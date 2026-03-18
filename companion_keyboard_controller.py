@@ -93,6 +93,15 @@ from datetime import datetime
 from threading import Thread, Lock
 from concurrent.futures import ThreadPoolExecutor
 from evdev import InputDevice, categorize, ecodes
+from dataclasses import dataclass, field
+
+@dataclass
+class DeviceState:
+    """Per-device mutable state for key tracking."""
+    held_keys: set = field(default_factory=set)
+    modifier_used: set = field(default_factory=set)
+    double_tap_last_tap: dict = field(default_factory=dict)
+    instant_key_last_fire: dict = field(default_factory=dict)
 
 class CompanionController:
     def __init__(self, companion_host="localhost", companion_port=8000, api_key=None):
@@ -167,14 +176,11 @@ class CompanionController:
             if code is not None and code in self.key_mapping:
                 self.instant_keys.add(code)
 
-        # Rate limiting for instant keys: track last fire time per key
-        self.instant_key_last_fire = {}
+        # Rate limiting for instant keys: min interval between fires
         self.instant_key_min_interval = 0.15  # Min seconds between fires for same key
 
-        # Double-tap detection: key → (last_tap_time, action_config)
-        # If the same key is tapped twice within double_tap_window seconds, fire the double-tap action
+        # Double-tap detection: key → action_config
         self.double_tap_actions = {}
-        self.double_tap_last_tap = {}
         self.double_tap_window = 0.4  # seconds
         double_tap_config = {
             'KEY_MINUS': {'type': 'http', 'method': 'POST', 'url': 'http://localhost:3000/api/swap-sides'},
@@ -183,10 +189,6 @@ class CompanionController:
             code = getattr(ecodes, key_name, None)
             if code is not None:
                 self.double_tap_actions[code] = action
-
-        # Modifier state tracking
-        self.held_keys = set()          # Currently physically held key codes
-        self.modifier_used = set()      # Modifiers that were used in a combo (suppress their normal action)
 
         # Setup signal handler for graceful exit
         signal.signal(signal.SIGINT, self.signal_handler)
@@ -445,23 +447,20 @@ class CompanionController:
 
         return devices
 
-    def find_keyboard_device(self):
-        """Find a USB keyboard device, preferring macro keyboards."""
-        devices = [evdev.InputDevice(path) for path in evdev.list_devices()]
+    def find_keyboard_devices(self):
+        """Find all matching USB keyboard devices."""
+        all_devices = [evdev.InputDevice(path) for path in evdev.list_devices()]
+        found = []
 
-        # First, try to find PCsensor MK321G specifically
-        for device in devices:
-            if "pcsensor" in device.name.lower() and "keyboard" in device.name.lower():
-                print(f"Found PCsensor macro keyboard: {device.name} at {device.path}")
-                return device
+        for device in all_devices:
+            name = device.name.lower()
+            if ("pcsensor" in name and "keyboard" in name) or \
+               ("usb composite device" in name and "keyboard" in name) or \
+               ("liqi" in name and "keyboard" in name):
+                print(f"Found macro keyboard: {device.name} at {device.path}")
+                found.append(device)
 
-        # Then try USB Composite Device (CH552-based macro keyboards)
-        for device in devices:
-            if "usb composite device" in device.name.lower() and "keyboard" in device.name.lower():
-                print(f"Found USB macro keyboard: {device.name} at {device.path}")
-                return device
-
-        return None
+        return found
 
     def _http_press_button(self, page, row, column, max_retries=3):
         """Press a Companion button using the location API."""
@@ -743,7 +742,7 @@ class CompanionController:
             else:
                 self.press_companion_button(page, row, col)
 
-    def handle_key_event(self, event):
+    def handle_key_event(self, event, ds: DeviceState):
         """Handle keyboard key events with modifier combo support."""
         self.log_event_timing()
 
@@ -755,12 +754,12 @@ class CompanionController:
         key_name = ecodes.KEY.get(key_code, f"KEY_{key_code}")
 
         if event.value == 1:  # Key pressed down
-            self.held_keys.add(key_code)
+            ds.held_keys.add(key_code)
 
             # Check if a combo matches (any held modifier + this key)
             combo_fired = False
             for mod_code in self.modifier_keys:
-                if mod_code in self.held_keys and mod_code != key_code:
+                if mod_code in ds.held_keys and mod_code != key_code:
                     combo = (mod_code, key_code)
                     if combo in self.combo_mapping:
                         mod_name = ecodes.KEY.get(mod_code, f"KEY_{mod_code}")
@@ -768,7 +767,7 @@ class CompanionController:
                         self.logger.info(f"🔀 Combo: {mod_name}+{key_name}")
                         print(f"Combo: {mod_name}+{key_name}")
                         self._fire_action(action_config, f"{mod_name}+{key_name}")
-                        self.modifier_used.add(mod_code)
+                        ds.modifier_used.add(mod_code)
                         combo_fired = True
                         break
 
@@ -782,9 +781,9 @@ class CompanionController:
                     if key_code in self.instant_keys:
                         # Instant keys (knobs) - rate limited, bypass queue
                         now = time.time()
-                        last = self.instant_key_last_fire.get(key_code, 0)
+                        last = ds.instant_key_last_fire.get(key_code, 0)
                         if now - last >= self.instant_key_min_interval:
-                            self.instant_key_last_fire[key_code] = now
+                            ds.instant_key_last_fire[key_code] = now
                             self._fire_action(action_config, key_name, direct=True)
                         else:
                             self.logger.debug(f"Rate limited: {key_name} (too fast)")
@@ -803,24 +802,24 @@ class CompanionController:
                         self._fire_action(action_config, key_name)
 
         elif event.value == 0:  # Key released
-            self.held_keys.discard(key_code)
+            ds.held_keys.discard(key_code)
 
             # If modifier was released without being used in a combo, check for double-tap or fire normal action
             if key_code in self.modifier_keys:
-                if key_code not in self.modifier_used:
+                if key_code not in ds.modifier_used:
                     # Check for double-tap
                     if key_code in self.double_tap_actions:
                         now = time.time()
-                        last = self.double_tap_last_tap.get(key_code, 0)
+                        last = ds.double_tap_last_tap.get(key_code, 0)
                         if now - last <= self.double_tap_window:
                             # Double-tap detected
-                            self.double_tap_last_tap[key_code] = 0  # Reset so triple-tap doesn't re-fire
+                            ds.double_tap_last_tap[key_code] = 0  # Reset so triple-tap doesn't re-fire
                             action_config = self.double_tap_actions[key_code]
                             self.logger.info(f"👆👆 Double-tap: {key_name}")
                             print(f"Double-tap: {key_name}")
                             self._fire_action(action_config, f"double:{key_name}")
                         else:
-                            self.double_tap_last_tap[key_code] = now
+                            ds.double_tap_last_tap[key_code] = now
                             # Single tap — fire normal action if mapped
                             if key_code in self.key_mapping:
                                 self.logger.info(f"🔼 Modifier {key_name} released (no combo) → firing normal action")
@@ -828,7 +827,7 @@ class CompanionController:
                     elif key_code in self.key_mapping:
                         self.logger.info(f"🔼 Modifier {key_name} released (no combo) → firing normal action")
                         self._fire_action(self.key_mapping[key_code], key_name)
-                self.modifier_used.discard(key_code)
+                ds.modifier_used.discard(key_code)
 
             # Instant keys don't need release handling
             elif key_code in self.instant_keys:
@@ -932,14 +931,14 @@ class CompanionController:
                 act_name = ecodes.KEY[act_code]
                 print(f"  {mod_name}+{act_name} → {action.get('method', 'POST')} {action['url']}")
 
-    def _event_loop(self):
-        """Run the event loop on the current device. Returns on device disconnect."""
+    def _event_loop(self, device, ds: DeviceState):
+        """Run the event loop on the given device. Returns on device disconnect."""
         loop_start = time.time()
-        for event in self.device.read_loop():
+        for event in device.read_loop():
             if not self.running:
                 self.logger.info("Main event loop exiting (running=False)")
                 return True  # Clean exit
-            self.handle_key_event(event)
+            self.handle_key_event(event, ds)
 
             # Periodic health check every 60 seconds
             now = time.time()
@@ -971,74 +970,77 @@ class CompanionController:
         print("\nScanning for input devices...")
         self.list_input_devices()
 
-        # Find keyboard device
-        self.device = self.find_keyboard_device()
-        if not self.device:
+        # Find all keyboard devices
+        devices = self.find_keyboard_devices()
+        if not devices:
             print("✗ No suitable keyboard device found!")
             print("Make sure your USB keyboard is connected and try again.")
             return False
 
-        try:
-            self.device.grab()
-            print(f"\n✓ Grabbed exclusive access to device (OS will not see key events)")
-        except Exception as e:
-            print(f"⚠ Could not grab device exclusively: {e}")
-
-        print(f"\n✓ Using device: {self.device.name}")
-        print(f"✓ Device path: {self.device.path}")
         self._print_mappings()
-        print(f"\nListening for key presses... (Ctrl+C to exit)")
+        print(f"\nListening for key presses on {len(devices)} device(s)... (Ctrl+C to exit)")
         print("-" * 40)
-        self.logger.info("🎮 Main event loop started, waiting for keyboard events...")
+
+        threads = []
+        for device in devices:
+            t = Thread(target=self._device_thread, args=(device,), daemon=True)
+            t.start()
+            threads.append(t)
+
+        for t in threads:
+            t.join()
+
+        return True
+
+    def _device_thread(self, device):
+        """Thread that manages one keyboard device, including reconnection."""
+        ds = DeviceState()
+
+        try:
+            device.grab()
+            print(f"✓ Grabbed: {device.name} at {device.path}")
+        except Exception as e:
+            print(f"⚠ Could not grab {device.name}: {e}")
+
+        self.logger.info(f"🎮 Started listening on {device.name} at {device.path}")
 
         while self.running:
             try:
-                self._event_loop()
+                self._event_loop(device, ds)
                 if not self.running:
                     break
 
             except PermissionError:
-                print(f"✗ Permission denied accessing {self.device.path}")
-                print("This script must be run with sudo privileges.")
-                return False
+                print(f"✗ Permission denied accessing {device.path}")
+                return
 
             except OSError as e:
-                # Device disconnected (errno 19 = ENODEV)
-                self.logger.warning(f"🔌 Device disconnected: {e}")
-                print(f"\n⚠ Keyboard disconnected: {e}")
+                self.logger.warning(f"🔌 Device disconnected: {device.name}: {e}")
+                print(f"\n⚠ Keyboard disconnected: {device.name}")
 
-                # Clean up old device
                 try:
-                    self.device.close()
+                    device.close()
                 except Exception:
                     pass
-                self.device = None
+                device = None
 
-                # Clear held key state
-                self.held_keys.clear()
-                self.modifier_used.clear()
+                # Reset per-device state
+                ds = DeviceState()
                 with self.state_lock:
                     self.pressed_buttons_threadsafe.clear()
 
-                # Drain the HTTP queue to prevent stale requests
-                while not self.http_queue.empty():
-                    try:
-                        self.http_queue.get_nowait()
-                    except queue.Empty:
-                        break
-
-                # Wait and scan for device to reappear
+                # Wait for any matching device to reappear at this path
                 reconnect_interval = 3
                 print(f"Waiting for keyboard to reconnect (checking every {reconnect_interval}s)...")
                 while self.running:
                     time.sleep(reconnect_interval)
-                    self.device = self.find_keyboard_device()
-                    if self.device:
-                        self.logger.info(f"🎮 Device reconnected: {self.device.name} at {self.device.path}")
-                        print(f"\n✓ Keyboard reconnected: {self.device.name}")
-                        print(f"✓ Device path: {self.device.path}")
+                    candidates = self.find_keyboard_devices()
+                    if candidates:
+                        device = candidates[0]
+                        self.logger.info(f"🎮 Device reconnected: {device.name} at {device.path}")
+                        print(f"\n✓ Keyboard reconnected: {device.name} at {device.path}")
                         try:
-                            self.device.grab()
+                            device.grab()
                             print("✓ Grabbed exclusive access to device")
                         except Exception as e:
                             print(f"⚠ Could not grab device exclusively: {e}")
@@ -1047,18 +1049,14 @@ class CompanionController:
                         break
 
             except Exception as e:
-                self.logger.error(f"Unexpected error: {type(e).__name__}: {e}")
-                print(f"✗ Unexpected error: {e}")
-                return False
+                self.logger.error(f"Unexpected error on {device.name if device else 'unknown'}: {type(e).__name__}: {e}")
+                return
 
-        # Clean up
-        if self.device:
+        if device:
             try:
-                self.device.close()
+                device.close()
             except Exception:
                 pass
-
-        return True
 
 def main():
     """Main function."""
