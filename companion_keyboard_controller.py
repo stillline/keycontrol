@@ -41,13 +41,43 @@ Features:
 # Format: {keyboard_key: (page, row, column)}
 
 BUTTON_MAPPINGS = {
-    # Keyboard Key  # Page, Row, Column  # Description
-    1:              (1, 0, 0),            # KEY_1 → Page 1, Row 0, Column 0
-    2:              (1, 0, 2),            # KEY_2 → Page 1, Row 0, Column 2
-    3:              (1, 0, 1),            # KEY_3 → Page 1, Row 0, Column 1
+    # Companion buttons: key → {'type': 'companion', 'page': P, 'row': R, 'col': C}
+    # HTTP actions:      key → {'type': 'http', 'method': 'POST', 'url': '...'}
+    # Key names match evdev constants (e.g. 'KEY_1', 'KEY_EQUAL')
+
+    # Companion buttons (existing 3-button mappings)
+    'KEY_1':     {'type': 'companion', 'page': 1, 'row': 0, 'col': 0},
+    'KEY_2':     {'type': 'companion', 'page': 1, 'row': 0, 'col': 2},
+    'KEY_3':     {'type': 'companion', 'page': 1, 'row': 0, 'col': 1},
+
+    'KEY_LEFTBRACE':  {'type': 'companion', 'page': 1, 'row': 1, 'col': 1},
+    'KEY_RIGHTBRACE': {'type': 'companion', 'page': 1, 'row': 1, 'col': 0},
+
+    # Knob 1 (left) - hardwired to volume keys in firmware
+    'KEY_VOLUMEDOWN': {'type': 'companion', 'page': 1, 'row': 1, 'col': 0},  # CCW
+    'KEY_VOLUMEUP':   {'type': 'companion', 'page': 1, 'row': 1, 'col': 1},  # CW
+
+    # Knob 2 (right) - supports custom keys
+    'KEY_J':          {'type': 'companion', 'page': 1, 'row': 1, 'col': 4},  # CCW
+    'KEY_K':          {'type': 'companion', 'page': 1, 'row': 1, 'col': 3},  # CW
+
+    'KEY_N':          {'type': 'companion', 'page': 1, 'row': 1, 'col': 2},
+    'KEY_M':          {'type': 'companion', 'page': 1, 'row': 1, 'col': 5},
+
+    # Scorebored HTTP actions (tap to increment)
+    'KEY_0':     {'type': 'http', 'method': 'POST', 'url': 'http://localhost:3000/api/score/left/1'},
+    'KEY_EQUAL': {'type': 'http', 'method': 'POST', 'url': 'http://localhost:3000/api/score/right/1'},
+
     # Add more mappings as needed:
-    # 4:              (1, 0, 3),          # KEY_4 → Page 1, Row 0, Column 3
-    # 5:              (1, 1, 0),          # KEY_5 → Page 1, Row 1, Column 0
+    # 'KEY_4':     {'type': 'companion', 'page': 1, 'row': 1, 'col': 0},
+}
+
+# Combo mappings: hold modifier + press key → action
+# Format: (modifier_key, action_key) → action_config
+# The modifier key's normal action is suppressed when used in a combo
+COMBO_MAPPINGS = {
+    ('KEY_MINUS', 'KEY_0'):     {'type': 'http', 'method': 'POST', 'url': 'http://localhost:3000/api/score/left/-1'},
+    ('KEY_MINUS', 'KEY_EQUAL'): {'type': 'http', 'method': 'POST', 'url': 'http://localhost:3000/api/score/right/-1'},
 }
 # ==========================================
 
@@ -101,20 +131,62 @@ class CompanionController:
         # Set default headers
         self.session.headers.update({"Content-Type": "application/json"})
 
-        # Key mapping: evdev key code → button location (page, row, column)
+        # Key mapping: evdev key code → action config
         self.key_mapping = {}
 
         # Track which buttons are currently pressed (to avoid duplicate calls)
         self.pressed_buttons = set()
 
         # Build key mapping from configuration
-        for key_num, button_location in BUTTON_MAPPINGS.items():
-            # Convert key number to evdev key code (KEY_1, KEY_2, etc.)
-            key_code = getattr(ecodes, f'KEY_{key_num}', None)
-            if key_code:
-                self.key_mapping[key_code] = button_location
+        for key_name, action in BUTTON_MAPPINGS.items():
+            key_code = getattr(ecodes, key_name, None)
+            if key_code is not None:
+                self.key_mapping[key_code] = action
             else:
-                print(f"⚠ Warning: KEY_{key_num} not found in evdev key codes")
+                print(f"⚠ Warning: {key_name} not found in evdev key codes")
+
+        # Build combo mapping: (modifier_code, action_code) → action config
+        self.combo_mapping = {}
+        self.modifier_keys = set()  # Keys that can act as modifiers
+        for (mod_name, act_name), action in COMBO_MAPPINGS.items():
+            mod_code = getattr(ecodes, mod_name, None)
+            act_code = getattr(ecodes, act_name, None)
+            if mod_code is not None and act_code is not None:
+                self.combo_mapping[(mod_code, act_code)] = action
+                self.modifier_keys.add(mod_code)
+            else:
+                print(f"⚠ Warning: combo {mod_name}+{act_name} has invalid key names")
+
+        # Keys that fire a single 'press' instead of down/up hold (knob encoders, etc.)
+        # These keys generate rapid-fire events so hold behavior is not useful
+        # They bypass the queue and use fire-and-forget with rate limiting
+        self.instant_keys = set()
+        instant_key_names = ['KEY_VOLUMEUP', 'KEY_VOLUMEDOWN', 'KEY_J', 'KEY_K']
+        for name in instant_key_names:
+            code = getattr(ecodes, name, None)
+            if code is not None and code in self.key_mapping:
+                self.instant_keys.add(code)
+
+        # Rate limiting for instant keys: track last fire time per key
+        self.instant_key_last_fire = {}
+        self.instant_key_min_interval = 0.15  # Min seconds between fires for same key
+
+        # Double-tap detection: key → (last_tap_time, action_config)
+        # If the same key is tapped twice within double_tap_window seconds, fire the double-tap action
+        self.double_tap_actions = {}
+        self.double_tap_last_tap = {}
+        self.double_tap_window = 0.4  # seconds
+        double_tap_config = {
+            'KEY_MINUS': {'type': 'http', 'method': 'POST', 'url': 'http://localhost:3000/api/swap-sides'},
+        }
+        for key_name, action in double_tap_config.items():
+            code = getattr(ecodes, key_name, None)
+            if code is not None:
+                self.double_tap_actions[code] = action
+
+        # Modifier state tracking
+        self.held_keys = set()          # Currently physically held key codes
+        self.modifier_used = set()      # Modifiers that were used in a combo (suppress their normal action)
 
         # Setup signal handler for graceful exit
         signal.signal(signal.SIGINT, self.signal_handler)
@@ -374,26 +446,20 @@ class CompanionController:
         return devices
 
     def find_keyboard_device(self):
-        """Find a keyboard device, preferring Logitech K400 if available."""
+        """Find a USB keyboard device, preferring macro keyboards."""
         devices = [evdev.InputDevice(path) for path in evdev.list_devices()]
 
-        # First, try to find Logitech K400 specifically
+        # First, try to find PCsensor MK321G specifically
         for device in devices:
-            if "logitech" in device.name.lower() and "k400" in device.name.lower():
-                print(f"Found Logitech K400: {device.name} at {device.path}")
+            if "pcsensor" in device.name.lower() and "keyboard" in device.name.lower():
+                print(f"Found PCsensor macro keyboard: {device.name} at {device.path}")
                 return device
 
-        # Fall back to any keyboard device
+        # Then try USB Composite Device (CH552-based macro keyboards)
         for device in devices:
-            capabilities = device.capabilities()
-            # Check if device has keyboard capabilities and specifically has keys 1, 2, 3
-            if ecodes.EV_KEY in capabilities:
-                keys = capabilities[ecodes.EV_KEY]
-                if (ecodes.KEY_1 in keys and
-                    ecodes.KEY_2 in keys and
-                    ecodes.KEY_3 in keys):
-                    print(f"Found keyboard device: {device.name} at {device.path}")
-                    return device
+            if "usb composite device" in device.name.lower() and "keyboard" in device.name.lower():
+                print(f"Found USB macro keyboard: {device.name} at {device.path}")
+                return device
 
         return None
 
@@ -574,6 +640,37 @@ class CompanionController:
         self.logger.error(f"Button UP failed after {total_duration:.3f}s and {max_retries} attempts")
         return False
 
+    def _http_generic_request(self, method, url, max_retries=3):
+        """Make a generic HTTP request (for scorebored and other non-Companion APIs)."""
+        operation_start = time.time()
+        self.logger.debug(f"Starting {method} request to {url}")
+
+        for attempt in range(max_retries):
+            try:
+                response = self.session.request(method, url, timeout=5)
+                if response.status_code in [200, 201, 204]:
+                    operation_end = time.time()
+                    self.log_timing(f"HTTP {method} {url}", operation_start, operation_end, True, f"HTTP {response.status_code}")
+                    print(f"✓ {method} {url} → {response.status_code}")
+                    return True
+                else:
+                    if attempt < max_retries - 1:
+                        self.logger.warning(f"HTTP {response.status_code} on attempt {attempt + 1}, retrying")
+                        time.sleep(0.5)
+                    else:
+                        operation_end = time.time()
+                        self.log_timing(f"HTTP {method} {url}", operation_start, operation_end, False, f"HTTP {response.status_code}")
+                        print(f"✗ {method} {url} failed: HTTP {response.status_code}")
+            except requests.exceptions.RequestException as e:
+                if attempt < max_retries - 1:
+                    self.logger.warning(f"Network error attempt {attempt + 1}: {type(e).__name__}: {e}")
+                    time.sleep(0.5)
+                else:
+                    operation_end = time.time()
+                    self.log_timing(f"HTTP {method} {url}", operation_start, operation_end, False, f"Network error: {type(e).__name__}")
+                    print(f"✗ Network error after {max_retries} attempts: {e}")
+        return False
+
     def press_companion_button(self, page, row, column):
         """Press a Companion button using non-blocking queue system."""
         def success_callback(success, duration, details):
@@ -620,55 +717,147 @@ class CompanionController:
         """Trigger a button press action directly (for testing)."""
         return self.press_companion_button(page, row, column)
 
+    def _fire_action(self, action_config, key_name, direct=False):
+        """Fire an action (companion or http) based on config.
+
+        Args:
+            direct: If True, bypass the queue and fire directly in a thread.
+                    Used for rapid-fire keys (knobs) to avoid queue overflow.
+        """
+        if action_config['type'] == 'http':
+            url = action_config['url']
+            method = action_config.get('method', 'POST')
+            self.logger.info(f"🔽 Key pressed: {key_name} → {method} {url}")
+            print(f"Key pressed: {key_name} → {method} {url}")
+            self.http_executor.submit(self._http_generic_request, method, url)
+
+        elif action_config['type'] == 'companion':
+            page = action_config['page']
+            row = action_config['row']
+            col = action_config['col']
+            self.logger.info(f"🔽 Key pressed: {key_name} → Companion Page {page}, Row {row}, Col {col}")
+            print(f"Key pressed: {key_name} → Companion Page {page}, Row {row}, Col {col}")
+            if direct:
+                # Bypass queue - fire and forget directly in thread pool
+                self.http_executor.submit(self._http_press_button, page, row, col, 1)
+            else:
+                self.press_companion_button(page, row, col)
+
     def handle_key_event(self, event):
-        """Handle keyboard key events for press-and-hold behavior."""
-        # Log event timing to detect processing delays
+        """Handle keyboard key events with modifier combo support."""
         self.log_event_timing()
 
-        if event.type == ecodes.EV_KEY:
-            if event.code in self.key_mapping:
-                event_start = time.time()
-                page, row, column = self.key_mapping[event.code]
-                key_name = ecodes.KEY[event.code]
-                button_id = (page, row, column)
+        if event.type != ecodes.EV_KEY:
+            return
 
-                if event.value == 1:  # Key pressed down
-                    # Check pressed buttons state thread-safely
-                    with self.state_lock:
-                        already_pressed = button_id in self.pressed_buttons_threadsafe
+        event_start = time.time()
+        key_code = event.code
+        key_name = ecodes.KEY.get(key_code, f"KEY_{key_code}")
 
-                    if not already_pressed:
-                        self.logger.info(f"🔽 Key pressed: {key_name} → HOLDING button at Page {page}, Row {row}, Column {column}")
-                        print(f"Key pressed: {key_name} → HOLDING button at Page {page}, Row {row}, Column {column}")
+        if event.value == 1:  # Key pressed down
+            self.held_keys.add(key_code)
 
-                        # Queue the request (non-blocking) - the callback will update pressed_buttons_threadsafe
-                        queued = self.press_companion_button_down(page, row, column)
-                        if not queued:
-                            self.logger.error(f"Failed to queue button down for {key_name}")
+            # Check if a combo matches (any held modifier + this key)
+            combo_fired = False
+            for mod_code in self.modifier_keys:
+                if mod_code in self.held_keys and mod_code != key_code:
+                    combo = (mod_code, key_code)
+                    if combo in self.combo_mapping:
+                        mod_name = ecodes.KEY.get(mod_code, f"KEY_{mod_code}")
+                        action_config = self.combo_mapping[combo]
+                        self.logger.info(f"🔀 Combo: {mod_name}+{key_name}")
+                        print(f"Combo: {mod_name}+{key_name}")
+                        self._fire_action(action_config, f"{mod_name}+{key_name}")
+                        self.modifier_used.add(mod_code)
+                        combo_fired = True
+                        break
 
-                elif event.value == 0:  # Key released
-                    # Check pressed buttons state thread-safely
+            if not combo_fired:
+                # If this is a modifier key, just track it — wait for release to fire normal action
+                if key_code in self.modifier_keys:
+                    self.logger.debug(f"Modifier {key_name} held, waiting for combo or release")
+                # Normal key with mapping — handle companion hold or http fire
+                elif key_code in self.key_mapping:
+                    action_config = self.key_mapping[key_code]
+                    if key_code in self.instant_keys:
+                        # Instant keys (knobs) - rate limited, bypass queue
+                        now = time.time()
+                        last = self.instant_key_last_fire.get(key_code, 0)
+                        if now - last >= self.instant_key_min_interval:
+                            self.instant_key_last_fire[key_code] = now
+                            self._fire_action(action_config, key_name, direct=True)
+                        else:
+                            self.logger.debug(f"Rate limited: {key_name} (too fast)")
+                    elif action_config['type'] == 'companion':
+                        page = action_config['page']
+                        row = action_config['row']
+                        col = action_config['col']
+                        button_id = (page, row, col)
+                        with self.state_lock:
+                            already_pressed = button_id in self.pressed_buttons_threadsafe
+                        if not already_pressed:
+                            self.logger.info(f"🔽 Key pressed: {key_name} → HOLDING button at Page {page}, Row {row}, Column {col}")
+                            print(f"Key pressed: {key_name} → HOLDING button at Page {page}, Row {row}, Column {col}")
+                            self.press_companion_button_down(page, row, col)
+                    elif action_config['type'] == 'http':
+                        self._fire_action(action_config, key_name)
+
+        elif event.value == 0:  # Key released
+            self.held_keys.discard(key_code)
+
+            # If modifier was released without being used in a combo, check for double-tap or fire normal action
+            if key_code in self.modifier_keys:
+                if key_code not in self.modifier_used:
+                    # Check for double-tap
+                    if key_code in self.double_tap_actions:
+                        now = time.time()
+                        last = self.double_tap_last_tap.get(key_code, 0)
+                        if now - last <= self.double_tap_window:
+                            # Double-tap detected
+                            self.double_tap_last_tap[key_code] = 0  # Reset so triple-tap doesn't re-fire
+                            action_config = self.double_tap_actions[key_code]
+                            self.logger.info(f"👆👆 Double-tap: {key_name}")
+                            print(f"Double-tap: {key_name}")
+                            self._fire_action(action_config, f"double:{key_name}")
+                        else:
+                            self.double_tap_last_tap[key_code] = now
+                            # Single tap — fire normal action if mapped
+                            if key_code in self.key_mapping:
+                                self.logger.info(f"🔼 Modifier {key_name} released (no combo) → firing normal action")
+                                self._fire_action(self.key_mapping[key_code], key_name)
+                    elif key_code in self.key_mapping:
+                        self.logger.info(f"🔼 Modifier {key_name} released (no combo) → firing normal action")
+                        self._fire_action(self.key_mapping[key_code], key_name)
+                self.modifier_used.discard(key_code)
+
+            # Instant keys don't need release handling
+            elif key_code in self.instant_keys:
+                pass
+
+            # Release companion buttons on key up
+            elif key_code in self.key_mapping:
+                action_config = self.key_mapping[key_code]
+                if action_config['type'] == 'companion':
+                    page = action_config['page']
+                    row = action_config['row']
+                    col = action_config['col']
+                    button_id = (page, row, col)
                     with self.state_lock:
                         is_pressed = button_id in self.pressed_buttons_threadsafe
-
                     if is_pressed:
-                        self.logger.info(f"🔼 Key released: {key_name} → RELEASING button at Page {page}, Row {row}, Column {column}")
-                        print(f"Key released: {key_name} → RELEASING button at Page {page}, Row {row}, Column {column}")
+                        self.logger.info(f"🔼 Key released: {key_name} → RELEASING button at Page {page}, Row {row}, Column {col}")
+                        print(f"Key released: {key_name} → RELEASING button at Page {page}, Row {row}, Column {col}")
+                        self.press_companion_button_up(page, row, col)
 
-                        # Queue the request (non-blocking) - the callback will update pressed_buttons_threadsafe
-                        queued = self.press_companion_button_up(page, row, column)
-                        if not queued:
-                            self.logger.error(f"Failed to queue button up for {key_name}")
+        # Log total event handling time
+        event_end = time.time()
+        event_duration = event_end - event_start
+        ev_action = "PRESS" if event.value == 1 else "RELEASE"
 
-                # Log total event handling time (this is where hangs become visible)
-                event_end = time.time()
-                event_duration = event_end - event_start
-                action = "PRESS" if event.value == 1 else "RELEASE"
-
-                if event_duration > self.hang_threshold:
-                    self.logger.error(f"🐢 SLOW EVENT PROCESSING: {key_name} {action} took {event_duration:.3f}s (hang detected!)")
-                else:
-                    self.logger.debug(f"Event processed: {key_name} {action} in {event_duration:.3f}s")
+        if event_duration > self.hang_threshold:
+            self.logger.error(f"🐢 SLOW EVENT PROCESSING: {key_name} {ev_action} took {event_duration:.3f}s (hang detected!)")
+        else:
+            self.logger.debug(f"Event processed: {key_name} {ev_action} in {event_duration:.3f}s")
 
     def test_companion_connection(self):
         """Test connection to Companion button API."""
@@ -683,15 +872,23 @@ class CompanionController:
             print(f"  Make sure Companion is running on {self.base_url}")
             return False
 
-        # Test the button press API with the first configured button
+        # Test the button press API with the first companion button
         if not self.key_mapping:
             print("⚠ No button mappings configured!")
             return False
 
-        # Get the first button mapping for testing
-        first_button = next(iter(self.key_mapping.values()))
-        page, row, column = first_button
+        # Find the first companion mapping for testing
+        first_companion = None
+        for action in self.key_mapping.values():
+            if action['type'] == 'companion':
+                first_companion = action
+                break
 
+        if not first_companion:
+            print("⚠ No Companion button mappings configured (HTTP-only mode)")
+            return True
+
+        page, row, column = first_companion['page'], first_companion['row'], first_companion['col']
         print(f"Testing button press API with Page {page}, Row {row}, Column {column}...")
 
         test_url = f"{self.base_url}/api/location/{page}/{row}/{column}/press"
@@ -719,8 +916,49 @@ class CompanionController:
             print(f"✗ Network error testing button API: {e}")
             return False
 
+    def _print_mappings(self):
+        """Print current button and combo mappings."""
+        print("\nButton mappings:")
+        for key_code, action in self.key_mapping.items():
+            key_name = ecodes.KEY[key_code]
+            if action['type'] == 'companion':
+                print(f"  {key_name} → Companion Page {action['page']}, Row {action['row']}, Col {action['col']}")
+            elif action['type'] == 'http':
+                print(f"  {key_name} → {action.get('method', 'POST')} {action['url']}")
+        if self.combo_mapping:
+            print("\nCombo mappings:")
+            for (mod_code, act_code), action in self.combo_mapping.items():
+                mod_name = ecodes.KEY[mod_code]
+                act_name = ecodes.KEY[act_code]
+                print(f"  {mod_name}+{act_name} → {action.get('method', 'POST')} {action['url']}")
+
+    def _event_loop(self):
+        """Run the event loop on the current device. Returns on device disconnect."""
+        loop_start = time.time()
+        for event in self.device.read_loop():
+            if not self.running:
+                self.logger.info("Main event loop exiting (running=False)")
+                return True  # Clean exit
+            self.handle_key_event(event)
+
+            # Periodic health check every 60 seconds
+            now = time.time()
+            if now - loop_start > 60:
+                queue_stats = self.get_queue_stats()
+                self.logger.info(f"🎮 Event loop health check: {self.event_count} events processed")
+                self.logger.info(f"📊 Queue stats: {queue_stats['queued']} queued, {queue_stats['processed']} processed, {queue_stats['failed']} failed, {queue_stats['queue_size']} pending")
+                if self.api_call_count > 0:
+                    avg_api_time = self.total_api_time / self.api_call_count
+                    self.logger.info(f"⚡ API performance: {self.api_call_count} calls, avg {avg_api_time:.3f}s/call")
+                with self.state_lock:
+                    pressed_count = len(self.pressed_buttons_threadsafe)
+                if pressed_count > 0:
+                    self.logger.info(f"🔘 Currently holding {pressed_count} buttons")
+                loop_start = now
+        return True  # read_loop ended normally
+
     def run(self):
-        """Main run loop."""
+        """Main run loop with automatic device reconnection."""
         print("Bitfocus Companion Keyboard Controller")
         print("=" * 40)
 
@@ -741,57 +979,84 @@ class CompanionController:
             return False
 
         try:
-            print(f"\n✓ Using device: {self.device.name}")
-            print(f"✓ Device path: {self.device.path}")
-            print("\nButton mappings:")
-            for key_code, button_location in self.key_mapping.items():
-                key_name = ecodes.KEY[key_code]
-                page, row, column = button_location
-                print(f"  {key_name} → Button at Page {page}, Row {row}, Column {column}")
-
-            print(f"\nListening for key presses... (Ctrl+C to exit)")
-            print("-" * 40)
-            self.logger.info("🎮 Main event loop started, waiting for keyboard events...")
-
-            # Main event loop
-            loop_start = time.time()
-            for event in self.device.read_loop():
-                if not self.running:
-                    self.logger.info("Main event loop exiting (running=False)")
-                    break
-                self.handle_key_event(event)
-
-                # Periodic health check every 60 seconds
-                now = time.time()
-                if now - loop_start > 60:
-                    # Get queue statistics
-                    queue_stats = self.get_queue_stats()
-
-                    self.logger.info(f"🎮 Event loop health check: {self.event_count} events processed")
-                    self.logger.info(f"📊 Queue stats: {queue_stats['queued']} queued, {queue_stats['processed']} processed, {queue_stats['failed']} failed, {queue_stats['queue_size']} pending")
-
-                    if self.api_call_count > 0:
-                        avg_api_time = self.total_api_time / self.api_call_count
-                        self.logger.info(f"⚡ API performance: {self.api_call_count} calls, avg {avg_api_time:.3f}s/call")
-
-                    # Log current pressed buttons
-                    with self.state_lock:
-                        pressed_count = len(self.pressed_buttons_threadsafe)
-                    if pressed_count > 0:
-                        self.logger.info(f"🔘 Currently holding {pressed_count} buttons")
-
-                    loop_start = now
-
-        except PermissionError:
-            print(f"✗ Permission denied accessing {self.device.path}")
-            print("This script must be run with sudo privileges.")
-            return False
+            self.device.grab()
+            print(f"\n✓ Grabbed exclusive access to device (OS will not see key events)")
         except Exception as e:
-            print(f"✗ Unexpected error: {e}")
-            return False
-        finally:
-            if self.device:
+            print(f"⚠ Could not grab device exclusively: {e}")
+
+        print(f"\n✓ Using device: {self.device.name}")
+        print(f"✓ Device path: {self.device.path}")
+        self._print_mappings()
+        print(f"\nListening for key presses... (Ctrl+C to exit)")
+        print("-" * 40)
+        self.logger.info("🎮 Main event loop started, waiting for keyboard events...")
+
+        while self.running:
+            try:
+                self._event_loop()
+                if not self.running:
+                    break
+
+            except PermissionError:
+                print(f"✗ Permission denied accessing {self.device.path}")
+                print("This script must be run with sudo privileges.")
+                return False
+
+            except OSError as e:
+                # Device disconnected (errno 19 = ENODEV)
+                self.logger.warning(f"🔌 Device disconnected: {e}")
+                print(f"\n⚠ Keyboard disconnected: {e}")
+
+                # Clean up old device
+                try:
+                    self.device.close()
+                except Exception:
+                    pass
+                self.device = None
+
+                # Clear held key state
+                self.held_keys.clear()
+                self.modifier_used.clear()
+                with self.state_lock:
+                    self.pressed_buttons_threadsafe.clear()
+
+                # Drain the HTTP queue to prevent stale requests
+                while not self.http_queue.empty():
+                    try:
+                        self.http_queue.get_nowait()
+                    except queue.Empty:
+                        break
+
+                # Wait and scan for device to reappear
+                reconnect_interval = 3
+                print(f"Waiting for keyboard to reconnect (checking every {reconnect_interval}s)...")
+                while self.running:
+                    time.sleep(reconnect_interval)
+                    self.device = self.find_keyboard_device()
+                    if self.device:
+                        self.logger.info(f"🎮 Device reconnected: {self.device.name} at {self.device.path}")
+                        print(f"\n✓ Keyboard reconnected: {self.device.name}")
+                        print(f"✓ Device path: {self.device.path}")
+                        try:
+                            self.device.grab()
+                            print("✓ Grabbed exclusive access to device")
+                        except Exception as e:
+                            print(f"⚠ Could not grab device exclusively: {e}")
+                        print("Resuming key listening...")
+                        print("-" * 40)
+                        break
+
+            except Exception as e:
+                self.logger.error(f"Unexpected error: {type(e).__name__}: {e}")
+                print(f"✗ Unexpected error: {e}")
+                return False
+
+        # Clean up
+        if self.device:
+            try:
                 self.device.close()
+            except Exception:
+                pass
 
         return True
 
